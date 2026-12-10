@@ -20,67 +20,48 @@
 # target's .env names no OPUS_PLUGINS of its own.
 #
 # The instance's .env and volumes/ live only on the target and are never
-# touched. deploy/hosts.conf names each instance: <name> <ssh-host> <lxc-id>
-# <path-on-proxmox-host> <path-in-lxc>.
+# touched. deploy/hosts.conf names each instance: <name> <ssh-host>
+# <incus-guest> <path-in-guest>; <ssh-host> is root on the machine running
+# Incus, and everything happens inside the guest through `incus exec`.
 
 . "$(dirname "${BASH_SOURCE[0]}")/check.sh"
 . "$(dirname "${BASH_SOURCE[0]}")/revision.sh"
 
 opus_instance() {
-	read -r _ SSH_HOST LXC_ID HOST_PATH LXC_PATH < <(
+	read -r _ SSH_HOST GUEST GUEST_PATH < <(
 		grep -E "^$1[[:space:]]" deploy/hosts.conf
 	) || { echo "unknown instance: $1" >&2; exit 1; }
+	[[ "$GUEST" =~ ^[a-z][a-z0-9-]*$ && "$GUEST_PATH" = /* ]] \
+		|| { echo "deploy/hosts.conf: $1 needs <ssh-host> <incus-guest> <path-in-guest>" >&2; exit 2; }
 }
 
-# A Docker-root process inside the LXC cannot chown an NFS-backed bind: the
-# export maps it rather than it being the Proxmox host's root. Each mount source
-# is translated through pct's host/LXC bind mapping and changed on the host,
-# where ownership is authoritative; a volume on the LXC's own root filesystem
-# has no host path and is changed inside the LXC.
+# One command line run in the instance's guest; stdin passes through byte for byte.
+opus_guest() {
+	ssh "${SSH_HOST}" "incus exec ${GUEST} --mode=non-interactive -- $1"
+}
+
+# The guest is privileged and its binds are datasets of the same machine, so
+# root inside it owns the files as the machine's root does.
 opus_prepare_volumes() {
 	local mode=$1 uid="${OPUS_APP_UID:-1000}" gid="${OPUS_APP_GID:-1000}"
 	[[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || { echo "OPUS_APP_UID/GID must be numeric" >&2; exit 2; }
 	opus_instance "$2"
-	ssh "${SSH_HOST}" "sudo bash -s -- '${mode}' '${uid}' '${gid}' '${LXC_ID}' ${OPUS_VOLUME_OWNER[*]}" <<'REMOTE'
+	opus_guest "bash -s -- '${mode}' '${uid}' '${gid}' ${OPUS_VOLUME_OWNER[*]}" <<'REMOTE'
 set -euo pipefail
-mode=$1 uid=$2 gid=$3 lxc=$4 container=$5 scope=$6
-shift 6
+mode=$1 uid=$2 gid=$3 container=$4 scope=$5
+shift 5
 [[ "$scope" = all ]] && only=() || only=(-type d)
-resolve_host_path() {
-    local source=$1 host lxc_path candidate='' best=0 rest
-    while IFS=$'\t' read -r host lxc_path; do
-        case "$source" in
-            "$lxc_path"|"$lxc_path"/*)
-                if (( ${#lxc_path} > best )); then
-                    rest=${source#"$lxc_path"}
-                    candidate="${host}${rest}"
-                    best=${#lxc_path}
-                fi
-                ;;
-        esac
-    done < <(pct config "$lxc" | sed -nE 's/^mp[0-9]+: ([^,]+),mp=([^,]+).*/\1\t\2/p')
-    [[ -n "$candidate" ]] || { echo "no Proxmox bind maps $source" >&2; return 1; }
-    printf '%s\n' "$candidate"
-}
 for target in "$@"; do
-    mount=$(pct exec "$lxc" -- docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$target\"}}{{printf \"%s|%s|%s\" .Type .Name .Source}}{{end}}{{end}}" "$container")
+    mount=$(docker inspect -f "{{range .Mounts}}{{if eq .Destination \"$target\"}}{{printf \"%s|%s|%s\" .Type .Name .Source}}{{end}}{{end}}" "$container")
     IFS='|' read -r type name source <<<"$mount"
     [[ -n "$source" ]] || { echo "$container has no $target mount" >&2; exit 1; }
     if [[ "$type" = volume ]]; then
-        source=$(pct exec "$lxc" -- docker volume inspect -f '{{index .Options "device"}}' "$name")
+        source=$(docker volume inspect -f '{{index .Options "device"}}' "$name")
     fi
-    if path=$(resolve_host_path "$source" 2>/dev/null); then
-        printf '%s -> %s ' "$target" "$path"
-        stat -c 'mode=%a owner=%u:%g' "$path"
-        if [[ "$mode" = apply ]]; then
-            find -P "$path" "${only[@]}" -exec chown --no-dereference "$uid:$gid" {} +
-        fi
-    else
-        printf '%s -> lxc:%s ' "$target" "$source"
-        pct exec "$lxc" -- stat -c 'mode=%a owner=%u:%g' "$source"
-        if [[ "$mode" = apply ]]; then
-            pct exec "$lxc" -- find -P "$source" "${only[@]}" -exec chown --no-dereference "$uid:$gid" {} +
-        fi
+    printf '%s -> %s ' "$target" "$source"
+    stat -c 'mode=%a owner=%u:%g' "$source"
+    if [[ "$mode" = apply ]]; then
+        find -P "$source" "${only[@]}" -exec chown --no-dereference "$uid:$gid" {} +
     fi
 done
 REMOTE
@@ -197,33 +178,33 @@ opus_deploy() {
 			*) wiped+=" '${name}'" ;;
 		esac
 	done
-	for name in "${OPUS_SHIP_BUILT[@]}"; do wiped+=" && sudo mkdir -p '${name}'"; done
+	for name in "${OPUS_SHIP_BUILT[@]}"; do wiped+=" && mkdir -p '${name}'"; done
 
-	ssh "${SSH_HOST}" "sudo sh -c '! grep -q ^OPUS_PLUGINS= \"${HOST_PATH}/.env\"'" \
+	opus_guest "sh -c '! grep -q ^OPUS_PLUGINS= ${GUEST_PATH}/.env'" \
 		|| { echo "${instance}'s .env names OPUS_PLUGINS; it builds the plugins shipped under plugins/" >&2; exit 1; }
 
-	echo "==> sync → ${SSH_HOST}:${HOST_PATH}"
-	# tar over ssh (no rsync on the dev LXC): wipe every top-level path HEAD
+	echo "==> sync → ${SSH_HOST} ${GUEST}:${GUEST_PATH}"
+	# tar over ssh (no rsync in the workspace): wipe every top-level path HEAD
 	# tracks, so a file deleted from the repository leaves the target as well,
 	# then extract fresh. --touch: git archive stamps every file with the commit
 	# time, and BuildKit keeps a context file whose path, size and mtime match the
 	# last context it was sent by any compose project on the box — two modules
 	# committed in the same second were built with each other's file
-	ssh "${SSH_HOST}" "sudo mkdir -p '${HOST_PATH}' && cd '${HOST_PATH}' && sudo rm -rf ${wiped}"
-	ssh "${SSH_HOST}" "sudo tar xzf - --touch -C '${HOST_PATH}'" < "$shipped"
+	opus_guest "sh -c \"mkdir -p '${GUEST_PATH}' && cd '${GUEST_PATH}' && rm -rf ${wiped}\""
+	opus_guest "tar xzf - --touch -C '${GUEST_PATH}'" < "$shipped"
 
-	echo "==> compose up inside LXC ${LXC_ID}"
+	echo "==> compose up in ${GUEST}"
 	# --force-recreate: the extract above replaced the bind-mounted code dirs, so
 	# a container compose leaves running (unchanged image — e.g. a redeploy of the
 	# same tree) keeps the DELETED directory pinned as an empty /app. postgres is
 	# not forced: it is recreated only when its own definition changed, and its
 	# data dir is never wiped
-	ssh "${SSH_HOST}" "sudo pct exec ${LXC_ID} -- sh -c 'cd ${LXC_PATH} && docker compose up -d postgres && docker compose up -d --build --force-recreate ${OPUS_SERVICES[*]}'"
+	opus_guest "sh -c 'cd ${GUEST_PATH} && docker compose up -d postgres && docker compose up -d --build --force-recreate ${OPUS_SERVICES[*]}'"
 
 	echo "==> health"
 	for port in "${OPUS_HEALTH_PORTS[@]}"; do
 		# quiet while the service starts: curl -S names every refused attempt
-		ssh "${SSH_HOST}" "sudo pct exec ${LXC_ID} -- curl -fs --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://localhost:${port}/api/ping" \
+		opus_guest "curl -fs --retry 30 --retry-delay 2 --retry-connrefused --retry-all-errors http://localhost:${port}/api/ping" \
 			|| { echo "port ${port} did not answer /api/ping within a minute" >&2; exit 1; }
 		echo
 	done
@@ -231,7 +212,7 @@ opus_deploy() {
 
 	echo "==> prune"
 	# every rebuild leaves the image a service ran before untagged, and BuildKit's
-	# own collector let its cache outgrow the LXC's 32 GB root disk
-	ssh "${SSH_HOST}" "sudo pct exec ${LXC_ID} -- sh -c 'docker image prune -f --filter label=com.docker.compose.project=${OPUS_MODULE} >/dev/null && docker builder prune -f --max-used-space 8GB >/dev/null'"
+	# own collector let its cache outgrow the guest's root disk
+	opus_guest "sh -c 'docker image prune -f --filter label=com.docker.compose.project=${OPUS_MODULE} >/dev/null && docker builder prune -f --max-used-space 8GB >/dev/null'"
 	echo "deploy ${instance}: done"
 }
